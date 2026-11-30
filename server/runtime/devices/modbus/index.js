@@ -272,42 +272,63 @@ function MODBUSclient(_data, _logger, _events, _runtime) {
                 }
 
                 // --- STEP 2: READ PHASE 
-                var readVarsfnc = [];
+                // [Fix] Read promises and inter-frame delays are kept in two arrays.
+                // They used to be pushed into the same array, and because delay() resolves
+                // to undefined the old `result.length` check was always true: the timestamp
+                // and the connect-ok status were refreshed even when every read had failed,
+                // so an offline slave returned a frozen value with a fresh `ts`.
+                var readFnc = [];
+                var frameDelayFnc = [];
                 if (!data.property.options) {
                     for (var memaddr in memory) {
                         var tokenizedAddress = parseAddress(memaddr);
-                        readVarsfnc.push(
+                        readFnc.push(
                             _readMemory(parseInt(tokenizedAddress.address), memory[memaddr].Start, memory[memaddr].MaxSize, Object.values(memory[memaddr].Items))
                                 .catch(err => {
                                     logger.error(`'${data.name}' _readMemory error at ${memaddr}! ${err.message || err}`);
-                                    return []; 
+                                    return null;    // null = this read failed (was [] which looked like success)
                                 })
                         );
-                        readVarsfnc.push(delay(data.property.delay || 10));
+                        frameDelayFnc.push(delay(data.property.delay || 10));
                     }
                 } else {
                     for (var memaddr in mixItemsMap) {
-                        readVarsfnc.push(
+                        readFnc.push(
                             _readMemory(getMemoryAddress(parseInt(memaddr), false), mixItemsMap[memaddr].Start, mixItemsMap[memaddr].MaxSize, Object.values(mixItemsMap[memaddr].Items))
                                 .catch(err => {
                                     logger.error(`'${data.name}' _readMemory error at ${memaddr}! ${err.message || err}`);
-                                    return []; 
+                                    return null;    // null = this read failed (was [] which looked like success)
                                 })
                         );
-                        readVarsfnc.push(delay(data.property.delay || 10));
+                        frameDelayFnc.push(delay(data.property.delay || 10));
                     }
                 }
 
                 // Use allSettled to handle multiple slave failures without breaking the loop
-                const results = await Promise.allSettled(readVarsfnc);
-                // Extract successful results (status === 'fulfilled')
-                const result = results
-                    .filter(r => r.status === 'fulfilled')
-                    .map(r => r.value);
+                const results = await Promise.allSettled(readFnc.concat(frameDelayFnc));
+                // Only the first readFnc.length entries are read results
+                const readResults = results.slice(0, readFnc.length);
+                const result = [];
+                let okReads = 0;
+                for (const r of readResults) {
+                    if (r.status === 'fulfilled' && Array.isArray(r.value)) {
+                        okReads++;
+                        if (r.value.length) {
+                            result.push(r.value);
+                        }
+                    }
+                }
                 _checkWorking(false);
+                const cycleOk = (readFnc.length > 0 && okReads === readFnc.length);
                 if (result.length) {
                     let varsValueChanged = await _updateVarsValue(result);
-                    lastTimestampValue = new Date().getTime();
+                    // [Fix] Advance the timestamp only when every block of this cycle was
+                    // read successfully. A partially failed cycle must not make the whole
+                    // device look fresh, otherwise stale values are indistinguishable
+                    // from live ones on the client.
+                    if (cycleOk) {
+                        lastTimestampValue = new Date().getTime();
+                    }
                     _emitValues(varsValue);
                     if (this.addDaq && !utils.isEmptyObject(varsValueChanged)) {
                         this.addDaq(varsValueChanged, data.name, data.id);
@@ -315,8 +336,14 @@ function MODBUSclient(_data, _logger, _events, _runtime) {
                 } else {
                     // console.error('then error');
                 }
-                if (lastStatus !== 'connect-ok') {
-                    _emitStatus('connect-ok');
+                // [Fix] Report the outcome of this cycle instead of an unconditional connect-ok.
+                // A slave that stops answering now reports connect-error, so the UI status
+                // turns red and stale values are visible as stale.
+                if (readFnc.length > 0) {
+                    const cycleStatus = cycleOk ? 'connect-ok' : 'connect-error';
+                    if (lastStatus !== cycleStatus) {
+                        _emitStatus(cycleStatus);
+                    }
                 }
             } catch (reason) {
                 if (reason) {
